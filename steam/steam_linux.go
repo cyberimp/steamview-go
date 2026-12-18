@@ -2,11 +2,11 @@ package steam
 
 import (
 	"os"
-	"path"
+	"path/filepath"
 )
 
 func init() {
 	homeDir, _ := os.UserHomeDir()
-	CacheRoot = path.Join(homeDir, ".steam", "steam", "appcache")
-	imgRoot = path.Join(CacheRoot, "librarycache")
+	CacheRoot = filepath.Join(homeDir, ".steam", "steam", "appcache")
+	imgRoot = filepath.Join(CacheRoot, "librarycache")
 }

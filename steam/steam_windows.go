@@ -1,10 +1,11 @@
 package steam
 
 import (
-	"golang.org/x/sys/windows/registry"
 	"log"
-	"path"
+	"path/filepath"
 	"steamview-go/appinfo"
+
+	"golang.org/x/sys/windows/registry"
 )
 
 func init() {
@@ -21,8 +22,8 @@ func init() {
 	if err != nil {
 		log.Fatal(err, "! Do you have Steam installed?")
 	}
-	CacheRoot = path.Join(root, "appcache")
-	imgRoot = path.Join(CacheRoot, "librarycache")
+	CacheRoot = filepath.Join(root, "appcache")
+	imgRoot = filepath.Join(CacheRoot, "librarycache")
 }
 
 func GetAppId() uint32 {

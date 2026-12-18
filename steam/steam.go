@@ -3,7 +3,9 @@ package steam
 
 import (
 	"net/http"
+	"os"
 	"path"
+	"path/filepath"
 	"regexp"
 )
 
@@ -12,28 +14,47 @@ var (
 	CacheRoot string
 )
 
-func ServeCache(w http.ResponseWriter, r *http.Request) {
+func findCacheImage(appID, kind string) string {
+	appDir := filepath.Join(imgRoot, appID)
 
+	fileName := "logo.png"
+	if kind == "hero" {
+		fileName = "library_hero.jpg"
+	}
+
+	// 1. Проверяем <appid>/<hash>/<fileName> (актуальная структура с папками-хешами)
+	hashPattern := filepath.Join(appDir, "*", fileName)
+	if matches, err := filepath.Glob(hashPattern); err == nil && len(matches) > 0 {
+		return matches[0]
+	}
+
+	// 2. Проверяем напрямую <appid>/<fileName> (если папки-хеша нет)
+	directPath := filepath.Join(appDir, fileName)
+	if _, err := os.Stat(directPath); err == nil {
+		return directPath
+	}
+
+	return ""
+}
+
+func ServeCache(w http.ResponseWriter, r *http.Request) {
 	d, f := path.Split(r.URL.Path)
 	if d != "/cache/" {
 		http.NotFound(w, r)
 		return
 	}
 
-	//[1] - type, [2] - appid, [3] - extension
-	split := regexp.MustCompile(`(hero|logo)_(\d+)\.(jpg|png)`)
+	split := regexp.MustCompile(`^(hero|logo)_(\d+)\.(jpg|png)$`)
 	parse := split.FindStringSubmatch(f)
 	if parse == nil {
 		http.NotFound(w, r)
 		return
 	}
 
-	var fullPath string
-
-	if parse[1] == "hero" {
-		fullPath = path.Join(imgRoot, parse[2]+"_library_hero.jpg")
-	} else {
-		fullPath = path.Join(imgRoot, parse[2]+"_logo.png")
+	fullPath := findCacheImage(parse[2], parse[1])
+	if fullPath == "" {
+		http.NotFound(w, r)
+		return
 	}
 
 	http.ServeFile(w, r, fullPath)

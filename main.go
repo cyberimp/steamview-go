@@ -42,7 +42,7 @@ func main() {
 	setupHandles()
 
 	//start async parser of Steam DB
-	go appinfo.ParseAsync(path.Join(steam.CacheRoot, "appinfo.vdf"))
+	go appinfo.ParseAsync(path.Join(steam.CacheRoot, "appinfo"))
 
 	//start worker watching changes in current working appID
 	go worker.Serve()

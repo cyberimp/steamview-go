@@ -1,39 +1,52 @@
 package appinfo
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"io"
-	"log"
 	"os"
+	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 )
 
-type magic struct {
-	Magic   uint32
-	Version uint32
+const magicV2A uint32 = 0x0756442a
+
+type shardHeader struct {
+	Magic           uint32
+	Universe        uint32
+	ShardIndex      uint32
+	ShardCount      uint32
+	AppCount        uint32
+	IndexSize       uint32
+	StringCount     uint32
+	StringTableSize uint32
+	DataSize        uint32
+	IndexCRC        uint32
+	HeaderCRC       uint32
 }
 
-type appHeader struct {
-	AppId        uint32
-	Size         uint32
-	InfoState    uint32
-	LastUpdated  uint32
-	PicsToken    uint64
-	SHA1         [20]byte
-	ChangeNumber uint32
-	AppSHA1      [20]byte //added on dec 2022
+type indexEntry struct {
+	AppID       uint32
+	DataOffset  uint32
+	DataSize    uint32
+	SummarySize uint32
 }
 
 const (
 	typeArray byte = iota
 	typeString
 	typeUint32
-	//there are lotta types, but only string, uint32, and subtree markers are used
-	//btw float values are strings and time values are uint32
-	typeEndArray byte = 8
+	typeFloat
+	typePtr
+	typeWstring
+	typeColor
+	typeUint64
+	typeEndArray
+	typeInt64 = 10
 )
 
 type Node struct {
@@ -43,8 +56,8 @@ type Node struct {
 }
 
 type AppInfo struct {
-	Header appHeader
-	Root   *Node
+	AppID uint32
+	Root  *Node
 }
 
 var (
@@ -58,16 +71,22 @@ var (
 func GetProgress() float32 {
 	progressMutex.Lock()
 	defer progressMutex.Unlock()
+	if maxProgress == 0 {
+		return 0
+	}
 	return float32(progress) / float32(maxProgress)
 }
 
-func setProgress(value int64) {
+func addProgress(delta int64) {
 	progressMutex.Lock()
 	defer progressMutex.Unlock()
-	progress = value
+	progress += delta
 }
 
 func (n *Node) String() string {
+	if n == nil {
+		return ""
+	}
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("%q: ", n.Name))
 	if n.Array == nil {
@@ -82,8 +101,10 @@ func (n *Node) String() string {
 	return sb.String()
 }
 
-// GetValue gets value from tree, path separator is ':'
 func (n *Node) GetValue(path string) string {
+	if n == nil {
+		return ""
+	}
 	if path == n.Name {
 		return n.Value
 	}
@@ -101,8 +122,10 @@ func (n *Node) GetValue(path string) string {
 	return ""
 }
 
-// GetValue gets value from root of tree
 func (i *AppInfo) GetValue(path string) string {
+	if i == nil || i.Root == nil {
+		return ""
+	}
 	return i.Root.GetValue(path)
 }
 
@@ -127,7 +150,6 @@ func (i *AppInfo) GetHeight() string {
 	return i.GetValue("appinfo:common:library_assets:logo_position:height_pct")
 }
 
-// GetName returns name of game
 func (i *AppInfo) GetName() string {
 	if Reading {
 		return "_VDF_READING"
@@ -135,121 +157,221 @@ func (i *AppInfo) GetName() string {
 	return i.GetValue("appinfo:common:name")
 }
 
-func readUint32(f io.Reader) string {
-	var ch uint32
-	err := binary.Read(f, binary.LittleEndian, &ch)
-	if err != nil {
-		panic(err)
-	}
-	return fmt.Sprintf("%d", ch)
+func readUint32Val(r io.Reader) (uint32, error) {
+	var v uint32
+	err := binary.Read(r, binary.LittleEndian, &v)
+	return v, err
 }
 
-// readCString reads C string of variable width from file
-func readCString(f io.Reader) string {
-	var sb strings.Builder
-	ch := make([]byte, 1)
+func readUint32(r io.Reader) (string, error) {
+	v, err := readUint32Val(r)
+	return strconv.FormatUint(uint64(v), 10), err
+}
+
+func readInt64(r io.Reader) (string, error) {
+	var v int64
+	err := binary.Read(r, binary.LittleEndian, &v)
+	return strconv.FormatInt(v, 10), err
+}
+
+func readUint64(r io.Reader) (string, error) {
+	var v uint64
+	err := binary.Read(r, binary.LittleEndian, &v)
+	return strconv.FormatUint(v, 10), err
+}
+
+func readFloat32(r io.Reader) (string, error) {
+	var v float32
+	err := binary.Read(r, binary.LittleEndian, &v)
+	return strconv.FormatFloat(float64(v), 'f', -1, 32), err
+}
+
+func readCString(r *bytes.Reader) (string, error) {
+	var buf []byte
 	for {
-		_, err := f.Read(ch)
+		b, err := r.ReadByte()
 		if err != nil {
-			panic(err)
+			return "", err
 		}
-		if ch[0] == 0 {
-			return sb.String()
+		if b == 0 {
+			return string(buf), nil
 		}
-		sb.WriteByte(ch[0])
+		buf = append(buf, b)
 	}
 }
 
-// readNode reads tree recursively
-func readNode(r io.Reader) *Node {
-	curNode := new(Node)
-	var nodeType byte
-	err := binary.Read(r, binary.LittleEndian, &nodeType)
+func readKeyName(r *bytes.Reader, stringTable []string) (string, error) {
+	idx, err := readUint32Val(r)
 	if err != nil {
-		panic(err)
+		return "", err
+	}
+	if int(idx) >= len(stringTable) {
+		return "", fmt.Errorf("string table index %d out of range (%d)", idx, len(stringTable))
+	}
+	return stringTable[idx], nil
+}
+
+func readNode(r *bytes.Reader, stringTable []string) (*Node, error) {
+	nodeType, err := r.ReadByte()
+	if err != nil {
+		return nil, err
+	}
+
+	if nodeType == typeEndArray {
+		return nil, nil
+	}
+
+	curNode := new(Node)
+	curNode.Name, err = readKeyName(r, stringTable)
+	if err != nil {
+		return nil, err
 	}
 
 	switch nodeType {
-	case typeEndArray:
-		return nil
 	case typeArray:
-		curNode.Name = readCString(r)
-		for subNode := readNode(r); subNode != nil; subNode = readNode(r) {
+		for {
+			subNode, err := readNode(r, stringTable)
+			if err != nil {
+				return nil, err
+			}
+			if subNode == nil {
+				break
+			}
 			curNode.Array = append(curNode.Array, subNode)
 		}
 	case typeString:
-		curNode.Name = readCString(r)
-		curNode.Value = readCString(r)
-	case typeUint32:
-		curNode.Name = readCString(r)
-		curNode.Value = readUint32(r)
+		curNode.Value, err = readCString(r)
+	case typeUint32, typePtr, typeColor:
+		curNode.Value, err = readUint32(r)
+	case typeFloat:
+		curNode.Value, err = readFloat32(r)
+	case typeInt64:
+		curNode.Value, err = readInt64(r)
+	case typeUint64:
+		curNode.Value, err = readUint64(r)
+	case typeWstring:
+		curNode.Value, err = readUint32(r)
 	default:
-		log.Fatal("node type:", nodeType, " unknown!")
+		return nil, fmt.Errorf("unknown node type: %d", nodeType)
 	}
 
-	return curNode
+	if err != nil {
+		return nil, err
+	}
+	return curNode, nil
 }
 
 func GetAppInfo(appId uint32) AppInfo {
 	if Reading {
-		return AppInfo{
-			Header: appHeader{},
-			Root:   nil,
-		}
+		return AppInfo{}
 	}
 
 	num := sort.Search(len(collection), func(i int) bool {
-		return collection[i].Header.AppId >= appId
+		return collection[i].AppID >= appId
 	})
-	if num < len(collection) {
+	if num < len(collection) && collection[num].AppID == appId {
 		return collection[num]
-	} else {
-		return AppInfo{}
+	}
+	return AppInfo{}
+}
+
+func parseShardFile(filePath string) {
+	data, err := os.ReadFile(filePath)
+	if err != nil {
+		panic(err)
+	}
+	defer addProgress(int64(len(data)))
+
+	if len(data) < 44 {
+		panic(fmt.Sprintf("shard file too small: %s", filePath))
+	}
+
+	r := bytes.NewReader(data)
+	var hdr shardHeader
+	if err := binary.Read(r, binary.LittleEndian, &hdr); err != nil {
+		panic(err)
+	}
+	if hdr.Magic != magicV2A {
+		panic(fmt.Sprintf("unsupported magic in %s: 0x%x", filePath, hdr.Magic))
+	}
+
+	if hdr.AppCount == 0 {
+		return
+	}
+
+	// 1. Читаем индексные записи (начинаются сразу после 44-байтного заголовка)
+	entries := make([]indexEntry, hdr.AppCount)
+	for i := uint32(0); i < hdr.AppCount; i++ {
+		if err := binary.Read(r, binary.LittleEndian, &entries[i]); err != nil {
+			panic(err)
+		}
+		// Пропускаем оставшиеся байты сводки (SummarySize)
+		if _, err := r.Seek(int64(entries[i].SummarySize), io.SeekCurrent); err != nil {
+			panic(err)
+		}
+	}
+
+	// 2. Читаем таблицу строк (сразу после IndexSize)
+	stringTableOffset := int64(44 + hdr.IndexSize)
+	if _, err := r.Seek(stringTableOffset, io.SeekStart); err != nil {
+		panic(err)
+	}
+
+	stringTable := make([]string, hdr.StringCount)
+	for i := uint32(0); i < hdr.StringCount; i++ {
+		s, err := readCString(r)
+		if err != nil {
+			panic(fmt.Sprintf("failed to read string %d in %s: %v", i, filePath, err))
+		}
+		stringTable[i] = s
+	}
+
+	// 3. Читаем VDF-дерево для каждой игры (начинаются после StringTableSize)
+	dataSectionStart := stringTableOffset + int64(hdr.StringTableSize)
+	for _, entry := range entries {
+		// DataOffset указан от начала секции данных; первые 20 байт записи — Binary SHA-1
+		entryStart := dataSectionStart + int64(entry.DataOffset) + 20
+		if entryStart >= int64(len(data)) {
+			panic(fmt.Sprintf("invalid data offset for app %d in %s", entry.AppID, filePath))
+		}
+
+		vdfReader := bytes.NewReader(data[entryStart:])
+		root, err := readNode(vdfReader, stringTable)
+		if err != nil {
+			panic(fmt.Sprintf("failed to parse VDF for app %d in %s: %v", entry.AppID, filePath, err))
+		}
+
+		collection = append(collection, AppInfo{
+			AppID: entry.AppID,
+			Root:  root,
+		})
 	}
 }
 
-func ParseAsync(path string) {
-	f, err := os.Open(path)
-
+func ParseAsync(dirPath string) {
+	files, err := filepath.Glob(filepath.Join(dirPath, "appinfo_*.vdf"))
 	if err != nil {
 		panic(err)
 	}
-
-	info, err := f.Stat()
-	if err != nil {
-		panic("cannot read size of file:" + err.Error())
+	if len(files) == 0 {
+		panic("no appinfo_*.vdf shard files found in: " + dirPath)
 	}
-	maxProgress = info.Size()
 
-	defer func(f *os.File) {
-		_ = f.Close()
-	}(f)
-
-	err = binary.Read(f, binary.LittleEndian, new(magic))
-	if err != nil {
-		panic(err)
-	}
-	for {
-		var curApp AppInfo
-		err = binary.Read(f, binary.LittleEndian, &curApp.Header)
-		if err != nil {
-			if err == io.ErrUnexpectedEOF { // actually, we should read uint32 appID first, check it
-				break // for 0x00000000 value, breaking out if true, but it includes extra Seek call
-			} // every appid or changing AppInfo header struct, so we just bounce when file is ended
-			panic(err)
+	var totalSize int64
+	for _, file := range files {
+		if info, err := os.Stat(file); err == nil {
+			totalSize += info.Size()
 		}
-
-		curApp.Root = readNode(f)
-
-		nowLength, err := f.Seek(0, 1)
-		if err != nil {
-			panic(err)
-		}
-
-		setProgress(nowLength)
-
-		_ = readNode(f) //extra typeEndArray node at end of tree data, returns nil
-		collection = append(collection, curApp)
 	}
+	maxProgress = totalSize
+
+	for _, file := range files {
+		parseShardFile(file)
+	}
+
+	sort.Slice(collection, func(i, j int) bool {
+		return collection[i].AppID < collection[j].AppID
+	})
+
 	Reading = false
 }
