@@ -110,12 +110,18 @@ func parseSums() {
 	}
 }
 
-// serveFSCached is middleware for sending embedded resources with their md5sum as e-tag
+// serveFSCached lets browsers cache assets but revalidate HTML on every visit.
 func serveFSCached(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "public, max-age=2592000")
-		md5Sum := sumsMap[r.URL.Path]
-		w.Header().Set("ETag", md5Sum)
+		cleanPath := path.Clean(r.URL.Path)
+		if cleanPath == "/" || path.Ext(cleanPath) == ".html" {
+			w.Header().Set("Cache-Control", "no-cache")
+		} else {
+			w.Header().Set("Cache-Control", "public, max-age=2592000")
+		}
+		if sum := sumsMap[cleanPath]; sum != "" {
+			w.Header().Set("ETag", `"`+sum+`"`)
+		}
 		next.ServeHTTP(w, r)
 	})
 }
