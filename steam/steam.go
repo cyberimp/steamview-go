@@ -24,8 +24,25 @@ func findCacheImage(appID, kind string) string {
 
 	// 1. Проверяем <appid>/<hash>/<fileName> (актуальная структура с папками-хешами)
 	hashPattern := filepath.Join(appDir, "*", fileName)
-	if matches, err := filepath.Glob(hashPattern); err == nil && len(matches) > 0 {
-		return matches[0]
+	if matches, err := filepath.Glob(hashPattern); err == nil {
+		if len(matches) == 1 {
+			return matches[0]
+		}
+
+		var newest os.FileInfo
+		var newestPath string
+		for _, match := range matches {
+			info, err := os.Stat(match)
+			if err != nil || !info.Mode().IsRegular() {
+				continue
+			}
+			if newest == nil || info.ModTime().After(newest.ModTime()) {
+				newest, newestPath = info, match
+			}
+		}
+		if newest != nil {
+			return newestPath
+		}
 	}
 
 	// 2. Проверяем напрямую <appid>/<fileName> (если папки-хеша нет)
